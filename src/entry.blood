@@ -1,0 +1,101 @@
+namespace blsd
+
+// The scan appends UTF-8 names to one arena. Sorting moves only indices.
+@derive(Copy)
+priv struct Entry {
+    start: u32
+    end: u32
+    mode: u16
+    kind: u8
+    git: u8 = 0
+    marker: bool = false
+    broken: bool = false
+    links_dir: bool = false
+    failed: bool = false
+}
+
+@derive(Copy)
+priv struct Metadata {
+    size: u64
+    uid: u32
+    gid: u32
+    sec: i64
+    nano: u32
+    links: u32
+}
+
+priv struct Batch {
+    names: str = ""
+    rows: Vec<Entry> = []
+    data: Vec<Metadata> = []
+    inodes: Vec<u64> = []
+    allocated: Vec<u64> = []
+    targets: Map<u32,str> = Map.new()
+}
+
+@derive(Copy)
+priv struct NeedMask {
+    stat: bool
+    metadata: bool
+    inode: bool
+    allocated: bool
+    xattr: bool
+    target: bool
+    follow: bool
+    git: bool
+}
+
+priv fn requirements(o: Options) -> NeedMask {
+    let inode = o.json || o.blocks.contains("inode")
+    let allocated = o.blocks.contains("allocated_size")
+    let data = o.json || o.sort is "size" | "time"
+    for key in o.blocks {
+        if key is "user" | "group" | "date" | "links" | "size" | "size_value" { data = true }
+    }
+    let style = o.icon == "always" || o.color == "always"
+    NeedMask {
+        stat: data || inode || allocated || o.blocks.contains("permission") || style || o.indicator == "classify" || o.follow == "all",
+        metadata: data,
+        inode, allocated,
+        xattr: !o.noattr && !o.json && o.layout != "grid" && o.blocks.contains("permission"),
+        target: !o.nolink && o.layout != "grid" && (o.json || o.blocks.contains("name")),
+        follow: style || o.group != "none" || o.dirs || o.follow == "all",
+        git: o.git || o.sort == "git" || o.blocks.contains("git"),
+    }
+}
+
+priv fn name_of(b: Batch, i: u32) -> view str {
+    let r = b.rows[i]
+    b.names[r.start..r.end]
+}
+
+priv fn append_entry(mut b: Batch, n: str, move row: Entry, st: std.sys.CStat, need: NeedMask, o: Options) {
+    row.start = b.names.len().to_u32()
+    b.names.push(n)
+    row.end = b.names.len().to_u32()
+    if need.metadata {
+        let tm = match o.field {
+            "atime" => std.sys.stat_atime(st),
+            "ctime" => std.sys.stat_ctime(st),
+            "btime" => std.sys.stat_birth(st) ?? std.os.Timespec { sec: std.i64.MIN, nsec: 0 },
+            _ => std.sys.stat_mtime(st),
+        }
+        let size = if row.kind is 2 | 6 { std.sys.stat_rdev(st) } else { std.num.max(0, std.sys.stat_size(st)).to_u64() }
+        b.data.push(Metadata {
+            size, uid: std.sys.stat_uid(st), gid: std.sys.stat_gid(st),
+            sec: tm.sec, nano: tm.nsec.to_u32(), links: std.sys.stat_nlink(st).to_u32(),
+        })
+    }
+    if need.inode { b.inodes.push(std.sys.stat_ino(st)) }
+    if need.allocated { b.allocated.push(std.num.max(0, std.sys.stat_blocks(st)).to_u64() * 512) }
+    b.rows.push(row)
+}
+
+priv fn extension(n: str) -> view str {
+    let i = n.len()
+    while i > 1 {
+        i -= 1
+        if n.byte(i) == '.' { return n[i+1..n.len()] }
+    }
+    n[0..0]
+}

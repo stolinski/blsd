@@ -1,0 +1,152 @@
+namespace blsd
+
+priv struct Theme {
+    light: bool = false
+    colors: Map<str,str> = Map.new()
+    icons: Map<str,str> = Map.new()
+    ls: Map<str,str> = Map.new()
+}
+
+// Binary search by byte position. Rows have bounded length and each
+// key and glyph lives only once in the read-only segment.
+priv fn lookup(table: str,name: str) -> str {
+    if name.is_empty() || name.len() > 32 { return "" }
+    let low: u64 = 0
+    let high = table.len()
+    let bytes: [u8] = table
+    while low < high {
+        let mid = (low+high)/2
+        while mid > low && bytes[mid-1] != '\n' { mid -= 1 }
+        let space = std.bytes.find_byte(bytes,mid,high,' ')
+        if space == high { return "" }
+        let end = std.bytes.find_byte(bytes,space,high,'\n')
+        match folded(name,table[mid..space]) {
+            .Less => { high = mid },
+            .Greater => { low = end+1 },
+            .Equal => return table[space+1..end].clone(),
+        }
+    }
+    ""
+}
+
+priv fn type_index(r: Entry) -> u64 {
+    match r.kind {
+        4 => 0, 8 => if r.mode & 0o111 != 0 { 4 } else { 1 },
+        1 => 2, 12 => 3, 10 => if r.links_dir { 5 } else { 6 },
+        2 => 7, 6 => 8, _ => 9,
+    }
+}
+
+priv const UNICODE: [str;10] = ["📂","📄","📩","📬","🏗️","🗂️","🔖","🖨️","💽","📟"]
+priv const FANCY: [str;10] = ["","","󰈲","󰆨","","","","","󰜫",""]
+priv const TYPES: [str;10] = ["dir","file","pipe","socket","executable","symlink-dir","symlink-file","device-char","device-block","special"]
+priv const DIR_NAMES: [str;20] = [".git",".config","desktop","documents","downloads","node_modules","pictures","music","videos","bin","src","lib","public","private","assets","backups","config",".github","target","build"]
+
+priv fn prefix_matches(n: str,p: str) -> bool {
+    if n.len() < p.len() || !n.is_char_boundary(p.len()) || !(folded(n[0..p.len()],p) is .Equal) { return false }
+    n.len() == p.len() || n.byte(p.len()) is '.' | '-' | '_' || digit(n.byte(p.len()))
+}
+
+priv fn icon(t: Theme,r: Entry,n: str,unicode: bool) -> str {
+    let id = type_index(r)
+    if unicode { return UNICODE[id].clone() }
+    let custom = t.icons.len() > 0
+    if r.kind == 4 {
+        if custom {
+            let k = std.text.lower(n)
+            if t.icons.get_view_str("dir-name.$k") is .Some(x) { return x.to_owned() }
+        }
+        for d in DIR_NAMES {
+            if folded(d,n) is .Equal {
+                let glyph = lookup(FILENAMES,d)
+                if glyph != "" { return glyph }
+            }
+        }
+    } else if r.kind == 8 {
+        let ext: view str = extension(n)
+        if custom {
+            let k = std.text.lower(n)
+            if t.icons.get_view_str("name.$k") is .Some(x) { return x.to_owned() }
+        }
+        let by_name = lookup(FILENAMES,n)
+        if by_name != "" { return by_name }
+        if custom {
+            let k = std.text.lower(ext)
+            if t.icons.get_view_str("extension.$k") is .Some(x) { return x.to_owned() }
+        }
+        let by_ext = lookup(EXTENSIONS,ext)
+        if by_ext != "" { return by_ext }
+        let best = ""
+        for k in t.icons.keys_view() {
+            if k.starts_with("prefix.") && k.len() > best.len() && prefix_matches(n,k[7..k.len()]) { best = k.clone() }
+        }
+        if best != "" { return t.icons.get(best) ?? "" }
+        if prefix_matches(n,"log") { return "" }
+    }
+    if custom {
+        let key = TYPES[id].clone()
+        if t.icons.get_view_str("filetype.$key") is .Some(x) { return x.to_owned() }
+    }
+    FANCY[id].clone()
+}
+
+priv fn parse_ls(mut t: Theme,s: str) {
+    for pair in s.split(":") {
+        if (try pair.find("=")).ok() is .Some(i) {
+            let v: view str = pair[i+1..pair.len()]
+            let valid = true
+            for c in v.chars() { if (c < '0' || c > '9') && c != ';' { valid = false } }
+            if valid { t.ls.insert(pair[0..i].clone(),v.to_owned()) }
+        }
+    }
+}
+
+priv fn sgr(mut out: std.bytes.Bytes, code: str) {
+    out.push_str("\x1b[")
+    out.push_str(code)
+    out.push_byte('m')
+}
+
+priv fn paint(mut out: std.bytes.Bytes,t: Theme,key: str,dark: u64,light: u64) {
+    if t.colors.get_view_str(key) is .Some(code) { sgr(mut out,code) }
+    else {
+        out.push_str("\x1b[38;5;")
+        out.push_u64(if t.light { light } else { dark })
+        out.push_byte('m')
+    }
+}
+
+priv const INDICATORS: [str;10] = ["di","fi","pi","so","ex","ln","ln","cd","bd","no"]
+priv const DARK: [u64;10] = [33,184,44,44,40,44,44,172,44,44]
+priv const LIGHT: [u64;10] = [20,100,30,30,28,30,30,130,30,30]
+priv const COLOR_KEYS: [str;10] = ["file-type.dir.no-uid","file-type.file.no-exec-no-uid","file-type.pipe","file-type.socket","file-type.file.exec-no-uid","file-type.symlink.default","file-type.symlink.default","file-type.char-device","file-type.block-device","file-type.special"]
+
+priv fn paint_name(mut out: std.bytes.Bytes,t: Theme,r: Entry,n: str) {
+    let id = type_index(r)
+    if t.ls.len() > 0 {
+        if id == 1 {
+            let keys = t.ls.keys_view()
+            let i = keys.len()
+            while i > 0 {
+                i -= 1
+                let k: view str = keys[i]
+                if k.starts_with("*") && n.ends_with(k[1..k.len()]) {
+                    sgr(mut out,t.ls.values_view()[i])
+                    return
+                }
+            }
+        }
+        let key = if r.broken { "or" } else { INDICATORS[id].clone() }
+        if t.ls.get_view_str(key) is .Some(code) {
+            sgr(mut out,code)
+            return
+        }
+        if t.ls.get_view_str("no") is .Some(code) {
+            sgr(mut out,code)
+            return
+        }
+    }
+    if r.broken { paint(mut out,t,"file-type.symlink.broken",124,124) }
+    else { paint(mut out,t,COLOR_KEYS[id],DARK[id],LIGHT[id]) }
+    if r.mode & 0o6000 != 0 { sgr(mut out,"48;5;124") }
+}

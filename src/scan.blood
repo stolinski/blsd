@@ -1,0 +1,159 @@
+namespace blsd
+
+priv struct Scan {
+    need: NeedMask
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    path: std.bytes.Bytes = std.bytes.Bytes.new()
+    rules: Vec<Rule> = []
+    git: Git = Git {}
+    code: u8 = 0
+}
+
+priv fn issue(mut code: u8,level: u8,path: str,why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blsd: ${safe(path)}: $why")
+    code = std.num.max(code,level)
+}
+
+priv fn dir_id(st: std.sys.CStat) -> (u64,u64) { (std.sys.stat_dev(st),std.sys.stat_ino(st)) }
+
+// Total size follows the selected root only. Never follow a link found below it.
+priv fn total_size(root: str,initial: u64,mut code: u8) -> u64 needs { std.os.Libc, std.sys.Stdio } {
+    let todo: Vec<str> = [root.clone()]
+    let seen = Set.new<(u64,u64)>()
+    let buf = std.bytes.Bytes.new()
+    let sum = initial
+    while (try todo.pop()).ok() is .Some(path) {
+        try {
+            let dir = if path == root { std.os.DirFd.open_dir(path)? } else { std.os.DirFd.open_dir_nofollow(path)? }
+            defer dir.close_quiet()
+            if !seen.insert(dir_id(dir.borrow().fstat()?)) { continue }
+            let cur = std.os.DirCursor.new()
+            while cur.next(dir,mut buf,65536)? is .Some(e) {
+                let st = std.sys.stat_of(0,0)
+                dir.fstatat_in(buf,e.name_off,e.name_len,mut st,std.os.AT_SYMLINK_NOFOLLOW)?
+                let kind = std.sys.stat_mode(st) >> 12
+                if kind == 4 {
+                    let name = std.text.from_utf8_lossy(buf.view_range(e.name_off,e.name_off+e.name_len))
+                    todo.push(std.path.join(path,name))
+                } else if kind != 8 || (std.sys.stat_nlink(st) > 1 && !seen.insert(dir_id(st))) { continue }
+                sum = sum.saturating_add(std.num.max(0,std.sys.stat_size(st)).to_u64())
+            }
+        } catch { std.os.Errno { code: n } => issue(mut code,1,path,std.os.Errno { code: n }.message()) }
+    }
+    sum
+}
+
+priv fn hidden(o: Options,n: str) -> bool {
+    (n.starts_with(".") && (o.show == "visible-only" || o.dirs)) || matches_any(o.ignores,n)
+}
+
+priv fn collect(mut b: Batch,mut scan: Scan,o: Options,dir: std.os.DirFd,parent: str,absolute: str,
+                buf: std.bytes.Bytes,e: std.os.RawDirent,operand: bool,mut n: str) needs { std.os.Libc, Darwin, Linux, std.sys.Stdio } {
+    let raw = buf.view_range(e.name_off,e.name_off+e.name_len)
+    if !operand && e.hidden && (o.show == "visible-only" || o.dirs) { return }
+    n.clear()
+    try { n.push_utf8(raw)? } catch { std.Malformed { .. } => { n = std.text.from_utf8_lossy(raw) } }
+    if !operand && hidden(o,n) { return }
+    let need = scan.need
+    let row = Entry { start: 0, end: 0, mode: 0, kind: e.dtype }
+    let st = std.sys.stat_of(0,0)
+    if operand || need.stat || e.dtype == 0 {
+        try {
+            dir.fstatat_in(buf,e.name_off,e.name_len,mut st,std.os.AT_SYMLINK_NOFOLLOW)?
+        } catch { std.os.Errno { code } => {
+            issue(mut scan.code,if operand { 2 } else { 1 },std.path.join(parent,n),std.os.Errno { code }.message())
+            return
+        } }
+        row.mode = std.sys.stat_mode(st)
+        row.kind = (row.mode >> 12).to_u8()
+    }
+    if row.kind == 10 {
+        let follow = o.follow == "all" || (operand && o.follow == "args")
+        if follow || need.follow {
+            let dest = std.sys.stat_of(0,0)
+            try {
+                dir.fstatat_in(buf,e.name_off,e.name_len,mut dest,0)?
+                row.links_dir = std.sys.stat_mode(dest) >> 12 == 4
+                if follow {
+                    st = dest
+                    row.mode = std.sys.stat_mode(st)
+                    row.kind = (row.mode >> 12).to_u8()
+                }
+            } catch { std.os.Errno { code } => {
+                row.broken = true
+                row.failed = follow
+                if follow { issue(mut scan.code,1,std.path.join(parent,n),std.os.Errno { code }.message()) }
+            } }
+        }
+    }
+    if !operand && o.layout == "tree" && row.kind != 4 {
+        if o.dirs || (!o.filters.is_empty() && !matches_any(o.filters,n)) { return }
+    }
+    if need.git || o.gitignore {
+        let path = std.path.normalize(std.path.join(absolute,n))
+        if !operand && o.gitignore && ignored(scan.rules,path,n,row.kind == 4) { return }
+        if need.git { row.git = scan.git.states.get(path) ?? 0 }
+    }
+    let idx = b.rows.len().to_u32()
+    if need.target && row.kind == 10 && !row.failed {
+        let target: [u8;4096] = [0;4096]
+        if (try std.os.readlinkat(dir,n,mut target)).ok() is .Some(len) {
+            b.targets.insert(idx,std.text.from_utf8_lossy(target[0..len]))
+        }
+    }
+    if need.xattr && !row.failed {
+        let len = scan.path.len()
+        scan.path.push_bytes(raw)
+        scan.path.push_byte(0)
+        row.marker = has_attributes(scan.path)
+        scan.path.truncate(len)
+    }
+    append_entry(mut b,n,row,st,need,o)
+    if o.total && (o.blocks.contains("size") || o.blocks.contains("size_value")) && row.kind == 4 &&
+        ((!operand && n != "." && n != "..") || (operand && (o.dirs || o.layout == "tree"))) {
+        let size = b.data[idx].size
+        b.data[idx].size = total_size(std.path.join(parent,n),size,mut scan.code)
+    }
+}
+
+priv fn read_dir(mut scan: Scan,o: Options,path: str,absolute: str,operands: bool,raw: Vec<std.bytes.Bytes>,ancestors: Vec<(u64,u64)>,mut id: (u64,u64)) -> Batch
+    needs { std.os.Libc, Darwin, Linux, std.sys.Stdio } fails { std.os.Errno } {
+    let b = Batch {}
+    let name = ""
+    let dir = std.os.DirFd.open_dir(path)?
+    defer dir.close_quiet()
+    if o.follow == "all" && !operands {
+        id = dir_id(dir.borrow().fstat()?)
+        if ancestors.contains(id) {
+            issue(mut scan.code,1,path,"Symbolic link loop detected")
+            return b
+        }
+    }
+    scan.path.clear()
+    if !operands {
+        scan.path.push_str(path)
+        if !path.ends_with("/") { scan.path.push_byte('/') }
+    }
+    if operands || (o.show == "all" && o.layout != "tree" && !o.dirs) {
+        let extra = std.bytes.Bytes.new()
+        let count: u64 = if operands { o.paths.len() } else { 2 }
+        for i in 0..count {
+            extra.clear()
+            if operands && i < o.operands.len() { extra.push_bytes(raw[o.operands[i]].view_of()) }
+            else if operands { extra.push_str(o.paths[i]) }
+            else { extra.push_str(if i == 0 { "." } else { ".." }) }
+            let e = std.os.RawDirent { name_off: 0, name_len: extra.len(), dtype: 0 }
+            extra.push_byte(0)
+            collect(mut b,mut scan,o,dir,path,absolute,extra,e,operands,mut name)
+        }
+    }
+    if !operands {
+        let buf = std.mem.take(mut scan.buf)
+        let cur = std.os.DirCursor.new()
+        while cur.next(dir,mut buf,65536)? is .Some(e) {
+            collect(mut b,mut scan,o,dir,path,absolute,buf,e,false,mut name)
+        }
+        scan.buf = move buf
+    }
+    b
+}

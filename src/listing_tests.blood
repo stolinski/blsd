@@ -1,0 +1,199 @@
+namespace blsd
+
+@budget(max_heap_allocs: 0)
+priv fn compare_hot() -> bool {
+    folded("AAAAAAAAAAAAAAAAAAAAAAAAAAAA","aaaaaaaaaaaaaaaaaaaaaaaaaaaa") is .Equal &&
+    version("item9999999999999999999999999","item10000000000000000000000000") is .Less &&
+    lookup(EXTENSIONS,"RS") != "" && width("🏗️") == 2
+}
+
+test "compare hot paths do not allocate" {
+    assert compare_hot()
+}
+
+test "static icon tables and priority" {
+    for row in FILENAMES.lines() {
+        let pair = row.split(" ")
+        assert lookup(FILENAMES,std.text.ascii_upper_str(pair[0])) == pair[1]
+    }
+    for row in EXTENSIONS.lines() {
+        let pair = row.split(" ")
+        assert lookup(EXTENSIONS,std.text.ascii_upper_str(pair[0])) == pair[1]
+    }
+    let t = Theme {}
+    let r = Entry { start:0,end:0,kind:4,mode:0o755 }
+    assert icon(t,r,"foo.rs",false) == FANCY[0]
+    assert icon(t,r,"logs",false) == FANCY[0]
+    assert icon(t,r,".git",false) != FANCY[0]
+    r.kind = 8
+    assert icon(t,r,"run.sh",false) == lookup(EXTENSIONS,"sh")
+    assert icon(t,r,"run",false) == FANCY[4]
+    assert icon(t,r,"log.lsd.0",false) == lookup(EXTENSIONS,"log")
+    assert icon(t,r,"logger.rs",false) == lookup(EXTENSIONS,"rs")
+    assert icon(t,r,"login.json",false) == lookup(EXTENSIONS,"json")
+}
+
+test "color rules and file types" {
+    let t = Theme {}
+    parse_ls(mut t,"di=31:fi=33:*.rs=38;5;90:*.rs=32")
+    let out = std.bytes.Bytes.new()
+    let r = Entry { start:0,end:0,kind:8,mode:0 }
+    paint_name(mut out,t,r,"main.rs")
+    assert out.to_str()? == "\x1b[32m"
+    r.kind = 4
+    out.clear()
+    paint_name(mut out,t,r,"foo.rs")
+    assert out.to_str()? == "\x1b[31m"
+    for k in [1u8,2,4,6,8,10,12,14] {
+        r.kind = k
+        out.clear()
+        paint_name(mut out,Theme {},r,"x")
+        assert out.to_str()?.starts_with("\x1b[38;5;")
+    }
+}
+
+test "custom theme replaces LS_COLORS, even when empty" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/day.yaml","ls_colors: ''\nuser: 90\npermission:\n  read: dark_green")?
+        std.sys.Env.Test.set("TERM_BACKGROUND","light")
+        std.sys.Env.Test.set("LS_COLORS","di=31")
+        let o = Options { color:"always",light:"day" }
+        let t = load_theme(mut o,["/cfg"])
+        assert t.light && t.ls.len() == 0 && t.colors.len() == 2
+        assert t.colors.get("user")? == "38;5;90"
+    }
+}
+
+test "version sort handles suffixes, tilde, hidden names and zeros" {
+    for (a,b) in [(".",".."),("..",".x"),(".x","a"),("a1","a10"),("a9","a10"),("a1~rc","a1"),("a1.9","a1.11"),("a1.tar.gz","a2.tar.gz")] {
+        assert version(a,b) is .Less
+        assert version(b,a) is .Greater
+    }
+    assert version("a001","a1") is .Equal
+    assert folded("Ä","ä") is .Equal
+}
+
+priv fn fixture(names: Vec<str>,o: Options) -> Batch {
+    let b = Batch {}
+    for n in names {
+        let row = Entry { start:0,end:0,kind:8,mode:0 }
+        append_entry(mut b,n,row,std.sys.stat_of(0,8),requirements(o),o)
+    }
+    b
+}
+
+test "all sort ties, reverse, raw case and grouping" {
+    let o = Options { blocks:["name","size"] }
+    let b = fixture(["readme","README","aa","Z"],o)
+    for s in ["size","name","time","version","extension","Extension","git"] {
+        o.sort = s.clone()
+        assert ordering(b,0,1,o) is .Greater
+        o.reverse = true
+        assert ordering(b,0,1,o) is .Less
+        o.reverse = false
+    }
+    o.sort = "Name"
+    assert ordering(b,2,3,o) is .Greater
+    o.group = "first"
+    b.rows[0].kind = 4
+    o.reverse = true
+    assert indices(b,o)[0] == 0
+    o.sort = "none"
+    o.group = "last"
+    assert indices(b,o)[0] == 0
+}
+
+test "ignore stack, negation, directory pruning and glob classes" {
+    let rules: Vec<Rule> = []
+    add_rules(mut rules,"/r/","# ignore\n*.log\n!keep.log\n/root\nbuild/\n**/old/*.tmp")
+    assert ignored(rules,"/r/a.log","a.log",false)
+    assert !ignored(rules,"/r/keep.log","keep.log",false)
+    assert ignored(rules,"/r/root","root",false) && !ignored(rules,"/r/x/root","root",false)
+    assert ignored(rules,"/r/build","build",true) && !ignored(rules,"/r/build","build",false)
+    assert ignored(rules,"/r/x/old/a.tmp","a.tmp",false)
+    add_rules(mut rules,"/r/sub/","!other.log")
+    assert !ignored(rules,"/r/sub/other.log","other.log",false)
+    assert glob("?[a-z][!a-z]","界a1") && glob("**/*.rs","lib.rs")
+    assert !glob("*.rs","a/b.rs") && !valid_glob("[a")
+}
+
+test "porcelain v2 NUL records, rename source, conflict and rollup" {
+    let states = Map.new<str,u8>()
+    git_parse(mut states,"/r","? d/a b\x00! d/cache/\x001 A. N... 0 0 0 h h d/add\x002 R. N... 0 0 0 h h R100 renamed\x00original\x00u UU N... 0 0 0 0 h h h d/conflict\x00")
+    assert states.get("/r/d/a b")? == 16+rank('?')
+    assert states.get("/r/d/cache")? == 18
+    assert states.get("/r/renamed")? == rank('R')*16+1
+    assert !states.contains("/r/original")
+    assert states.get("/r/d")? == rank('A')*16+9
+}
+
+test "MemFs listing filters sorts and emits an aligned grid" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/demo")?
+        for name in ["b","A",".hidden","ignored.tmp","d","c"] { std.sys.write_text("/demo/$name","value")? }
+        let o = Options { layout:"grid", blocks:["name"], ignores:["*.tmp"],width:4 }
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("/demo")? { if !hidden(o,e.name) { names.push(e.name.clone()) } }
+        let b = fixture(names,o)
+        let r = Renderer { theme: Theme {},dates: Dates {} }
+        listing(mut r,b,indices(b,o),o,"","",0)?
+        r.writer.finish()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "A  c\nb  d\n"
+    }
+}
+
+test "broken stdout propagates at first flush" {
+    provide { std.sys.Stdio.BrokenPipe, std.sys.Clock.Fixed } {
+        let o = Options { layout:"oneline", blocks:["name"] }
+        let b = fixture(["hello"],o)
+        let r = Renderer { theme: Theme {},dates: Dates {} }
+        listing(mut r,b,indices(b,o),o,"","",0)?
+        assert (try r.writer.flush()).is_err()
+    }
+}
+
+test "JSON emits typed values without terminal decoration" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let o = Options { json:true,layout:"json",blocks:["name"],icon:"always",color:"always" }
+        let b = fixture(["a\n","file"],o)
+        let render = Renderer { theme: Theme {},dates: Dates {} }
+        render.writer.write_byte('[')?
+        listing(mut render,b,indices(b,o),o,"","/dir",0)?
+        render.writer.write_byte(']')?
+        render.writer.finish()?
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert !text.contains("\x1b") && text.contains("a\\n")
+        assert text.contains("\"size\":8") && text.contains("\"path\":\"/dir/file\"")
+        assert text.contains("1970-01-01T00:00:00Z")
+    }
+}
+
+test "bounded multi-block grid at 91 columns" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        let o = Options { layout:"grid",blocks:["name","links","size"],width:91 }
+        let names: Vec<str> = []
+        for i in 0..17 { names.push("long filename $i") }
+        let b = fixture(names,o)
+        let r = Renderer { theme: Theme {},dates: Dates {} }
+        listing(mut r,b,indices(b,o),o,"","",0)?
+        r.writer.finish()?
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() < 17
+        for line in lines { assert width(line) <= 91 && !line.ends_with(" ") }
+    }
+}
+
+test "date errors, zero-suffix versions and glob boundaries" {
+    assert !valid_date("+%J") && !valid_date("+%") && !valid_date("+%3")
+    assert valid_date("+%F %T%.3f %:z")
+    assert version("file0.txt","file.txt") is .Less
+    assert glob("**/old/*.txt","old/x.txt")
+    assert !glob("**/old/*.txt","veryold/x.txt")
+}
+
+test "nested theme maps, sequences and bad syntax" {
+    let config = yaml("color:\n  theme: {dark: night, light: day}\nblocks:\n  - name\n  - date\n")?
+    assert config.len() == 4 && config[0].0 == "color.theme.dark" && config[1].1 == "day"
+    assert (try yaml("color: 'broken")).is_err()
+}

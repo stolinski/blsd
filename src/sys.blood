@@ -1,0 +1,71 @@
+namespace blsd
+
+@repr(C)
+@derive(Copy)
+priv struct RecordHead { name: u64 }
+
+extern service Accounts {
+    fn getpwuid(uid: u32) -> Option<std.ffi.Ptr<blsd.RecordHead>> = "getpwuid";
+    fn getgrgid(gid: u32) -> Option<std.ffi.Ptr<blsd.RecordHead>> = "getgrgid";
+}
+
+extern service Darwin {
+    fn listxattr(@ptr path: [u8], list: Option<std.ffi.MutPtr<u8>>, size: std.ffi.CSize, options: i32) -> i64 = "listxattr";
+}
+
+extern service Linux {
+    fn llistxattr(@ptr path: [u8], list: Option<std.ffi.MutPtr<u8>>, size: std.ffi.CSize) -> i64 = "llistxattr";
+}
+
+priv fn has_attributes(path: [u8]) -> bool needs { Darwin, Linux } {
+    if std.os.target() is .MacOs { Darwin.listxattr(path,.None,std.ffi.CSize.from_u64(0),1) > 0 }
+    else if std.os.target() is .Linux { Linux.llistxattr(path,.None,std.ffi.CSize.from_u64(0)) > 0 }
+    else { false }
+}
+
+priv struct Names {
+    users: Map<u32,str> = Map.new()
+    groups: Map<u32,str> = Map.new()
+}
+
+priv fn cache_name(mut cache: Map<u32,str>, id: u32, user: bool, o: Options) needs { Accounts, std.Unsafe } {
+    if cache.contains(id) { return }
+    let s = "$id"
+    if !o.numeric {
+        let ptr = if user { Accounts.getpwuid(id) } else { Accounts.getgrgid(id) }
+        if ptr is .Some(p) {
+            // CStr is a tagged enum in native Blood memory. The first
+            // field of both libc structs is a plain char pointer.
+            let ptr_name = std.ffi.Ptr.from_raw<u8>(p.read().name)
+            let bytes = std.bytes.Bytes.new()
+            if !ptr_name.is_null() {
+                while bytes.len() < 4096 {
+                    let c = ptr_name.read_at(bytes.len())
+                    if c == 0 { break }
+                    bytes.push_byte(c)
+                }
+            }
+            let text = if bytes.is_empty() { "$id" } else { bytes.into_str_lossy() }
+            let i: u64 = 0
+            let count: u64 = 0
+            while i < text.len() && count < o.truncate {
+                i += std.text.decode_char(text,i).len
+                count += 1
+            }
+            s = safe(text[0..i])
+            if i < text.len() { s.push(o.marker) }
+        }
+    }
+    cache.insert(id,move s)
+}
+
+priv fn cache_owners(mut names: Names,b: Batch,o: Options) needs { Accounts, std.Unsafe } {
+    let users = o.blocks.contains("user")
+    let groups = o.blocks.contains("group")
+    if users || groups {
+        for m in b.data {
+            if users { cache_name(mut names.users,m.uid,true,o) }
+            if groups { cache_name(mut names.groups,m.gid,false,o) }
+        }
+    }
+}

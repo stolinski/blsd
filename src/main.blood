@@ -1,0 +1,65 @@
+namespace blsd
+
+priv const DEFAULT_CONFIG: str = """
+classic: false
+blocks: [permission, user, group, size, date, name]
+color:
+  when: auto
+  theme: default
+icons:
+  when: auto
+  theme: fancy
+  separator: " "
+layout: grid
+sorting:
+  column: name
+  reverse: false
+  dir-grouping: none
+size: default
+permission: rwx
+symlink-arrow: ⇒
+hyperlink: never
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, std.os.Libc, Accounts, Darwin, Linux } {
+        std.sys.Process.ignore_sigpipe()
+        let raw = std.os.args_bytes()
+        let args: Vec<str> = []
+        for word in raw { args.push(std.text.from_utf8_lossy(word.view_of())) }
+        let o = Options {}
+        let error = parse(mut o,args)
+        if error != "" {
+            std.sys.Stdio.eprintln("blsd: invalid option or value: ${safe(error)}")
+            return 2
+        }
+        let dirs = search_dirs()
+        if o.action == "" {
+            let flags = Options {}
+            if !configure(mut flags,args,dirs,o.config,o.skip) { return 2 }
+            o = move flags
+        }
+        let tty = std.sys.Stdio.is_tty(1)
+        let cols: u64 = if tty && (try std.os.term_winsize(1)).ok() is .Some(win) { win.cols.to_u64() } else { 0 }
+        if !resolve(mut o,tty,cols) {
+            std.sys.Stdio.eprintln("blsd: -R conflicts with -d and --tree")
+            return 2
+        }
+        try {
+            if o.action != "" {
+                let w = std.io.StdoutWriter.new()
+                w.write_str(match o.action { "help" => HELP, "config" => DEFAULT_CONFIG, _ => "blsd 0.1.0\n" })?
+                w.finish()?
+                return 0
+            }
+            let theme = load_theme(mut o,dirs)
+            run(mut o,move theme,raw)?
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => 141,
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("blsd: cannot write output")
+                2
+            },
+        }
+    }
+}

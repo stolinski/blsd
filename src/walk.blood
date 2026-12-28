@@ -1,0 +1,183 @@
+namespace blsd
+
+priv struct Frame {
+    path: str
+    absolute: str
+    depth: u64
+    batch: Batch = Batch {}
+    order: Vec<u32> = []
+    widths: Vec<u64> = []
+    pos: u64 = 0
+    rules: u64 = 0
+    opened: bool = false
+    retained: u64 = 0
+}
+
+priv fn child(path: str,n: str) -> str {
+    if path.ends_with("/") { "$path$n" } else { "$path/$n" }
+}
+
+priv fn walk(mut render: Renderer,mut scan: Scan,o: Options,root: str,multiple: bool)
+    needs { std.os.Libc, Darwin, Linux, Accounts, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let tree = o.layout == "tree"
+    let absolute = if scan.need.git || o.gitignore || o.link == "always" { std.sys.Fs.resolve(root) ?? root.clone() } else { "" }
+    let stack: Vec<Frame> = [Frame { path: root.clone(), absolute, depth: 0 }]
+    let ancestors: Vec<(u64,u64)> = []
+    let levels: Vec<bool> = []
+    // Limit suspended siblings to one high-water directory plus a small
+    // fixed allowance. Deep, wide paths resume by re-reading a sorted
+    // directory at its cursor instead of pinning one large batch per level.
+    let budget: u64 = 262144
+    let retained: u64 = 0
+    while !stack.is_empty() {
+        let f = stack.pop() ?? Frame { path: "", absolute: "", depth: 0 }
+        retained -= f.retained
+        if !f.opened {
+            if f.pos > 0 {
+                scan.rules.truncate(f.rules)
+                ancestors.truncate(f.depth)
+            }
+            f.rules = scan.rules.len()
+            if o.gitignore { load_rules(mut scan.rules,f.absolute,f.depth == 0) }
+            let id: (u64,u64) = (0,0)
+            try {
+                f.batch = read_dir(mut scan,o,f.path,f.absolute,false,[],ancestors,mut id)?
+            } catch { std.os.Errno { code } => {
+                issue(mut scan.code,if f.depth == 0 { 2 } else { 1 },f.path,std.os.Errno { code }.message())
+                scan.rules.truncate(f.rules)
+                if tree && f.depth > 0 { levels.truncate(f.depth-1) }
+                continue
+            } }
+            ancestors.push(id)
+            f.order = indices(f.batch,o)
+            let weight = f.batch.names.len()+f.order.len()*80+f.batch.targets.len()*4096
+            budget = std.num.max(budget,weight)
+            f.opened = true
+            cache_owners(mut render.names,f.batch,o)
+            if tree {
+                f.widths = measure(mut render,f.batch,f.order,o,f.absolute)
+            } else {
+                if f.pos == 0 && !o.json && (multiple || o.recursive) {
+                    if render.emitted { render.writer.write_byte('\n')? }
+                    spaces(mut render.line,f.depth*2)
+                    escaped(mut render.line,f.path,true)
+                    render.line.push_byte(':')
+                    newline(mut render)?
+                }
+                if f.pos == 0 {
+                    listing(mut render,f.batch,f.order,o,f.absolute,f.path,if o.recursive { (f.depth+1)*2 } else { 0 })?
+                    if o.recursive { render.writer.flush()? }
+                }
+                // Retain pending directory names only, never a parent's metadata.
+                if o.recursive && f.depth+1 < o.depth {
+                    let pending = Batch {}
+                    for i in f.order {
+                        if f.batch.rows[i].kind != 4 { continue }
+                        let n: view str = name_of(f.batch,i)
+                        if n == "." || n == ".." { continue }
+                        let row = f.batch.rows[i]
+                        row.start = pending.names.len().to_u32()
+                        pending.names.push(n)
+                        row.end = pending.names.len().to_u32()
+                        pending.rows.push(row)
+                    }
+                    f.batch = move pending
+                } else { f.batch = Batch {} }
+                f.order = []
+                for i in 0..f.batch.rows.len() { f.order.push(i.to_u32()) }
+            }
+        }
+        let descend = false
+        while f.pos < f.order.len() {
+            if tree && f.pos >= o.limit {
+                edge(mut render.line,levels,true,o,render.theme)
+                render.line.push_str("... and ")
+                render.line.push_u64(f.order.len()-f.pos)
+                render.line.push_str(" more")
+                newline(mut render)?
+                break
+            }
+            let i = f.order[f.pos]
+            f.pos += 1
+            let last = f.pos == f.order.len()
+            if tree {
+                cell(mut render,f.batch,i,o,f.absolute,f.widths,false,levels,true,last)
+                newline(mut render)?
+            }
+            if f.batch.rows[i].kind != 4 || f.depth+1 >= o.depth { continue }
+            let name = name_of(f.batch,i).to_owned()
+            if name == "." || name == ".." { continue }
+            let next = Frame { path: child(f.path,name), absolute: if f.absolute == "" { "" } else { child(f.absolute,name) }, depth: f.depth+1 }
+            if tree {
+                levels.push(!last)
+                render.writer.flush()?
+            }
+            f.retained = f.batch.names.len()+f.order.len()*80+f.batch.targets.len()*4096
+            if last || retained+f.retained > budget {
+                f.batch = Batch {}
+                f.order = []
+                f.widths = []
+                f.retained = 0
+                if !last { f.opened = false }
+            }
+            retained += f.retained
+            stack.push(std.mem.replace(mut f,Frame { path: "", absolute: "", depth: 0 }))
+            stack.push(move next)
+            descend = true
+            break
+        }
+        if !descend {
+            scan.rules.truncate(f.rules)
+            ancestors.truncate(f.depth)
+            if tree && f.depth > 0 { levels.truncate(f.depth-1) }
+        }
+    }
+}
+
+priv fn run(mut o: Options,move theme: Theme,raw: Vec<std.bytes.Bytes>) -> u8
+    needs { std.os.Libc, Darwin, Linux, Accounts, std.Unsafe, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env }
+    fails { std.sys.IoError } {
+    let scan = Scan { need: requirements(o) }
+    let cwd = if scan.need.git || o.link == "always" { std.sys.Fs.resolve(".") ?? "." } else { "" }
+    if scan.need.git {
+        for path in o.paths {
+            let p = std.path.join(cwd,path)
+            let dir = if (try std.sys.Fs.stat(p)).ok() is .Some(s) && s.kind is .Dir { p.clone() } else { std.path.parent(p) ?? "." }
+            status(mut scan.git,std.sys.Fs.resolve(dir) ?? dir.clone())
+        }
+        if scan.git.seen.len() == 0 && o.blocks.len() > 1 { o.blocks.retain { k => k != "git" } }
+    }
+    let render = Renderer { theme: move theme, dates: dates(o.date,std.sys.Clock.wall().ns/1000000000) }
+    if o.link == "always" { render.host = std.sys.Env.hostname() ?? "" }
+    let id: (u64,u64) = (0,0)
+    let args = read_dir(mut scan,o,".",cwd,true,raw,[],mut id) catch { std.os.Errno { code } => {
+        issue(mut scan.code,2,".",std.os.Errno { code }.message())
+        return 2
+    } }
+    let order = indices(args,o)
+    let files: Vec<u32> = []
+    let dirs: Vec<u32> = []
+    for i in order {
+        if args.rows[i].kind == 4 && (!o.dirs || o.layout == "tree") { dirs.push(i) }
+        else { files.push(i) }
+    }
+    cache_owners(mut render.names,args,o)
+    if o.json { render.writer.write_byte('[')? }
+    if o.layout == "tree" {
+        let sizes = measure(mut render,args,order,o,"")
+        if o.header { headings(mut render,o,sizes,0)? }
+        for i in order {
+            cell(mut render,args,i,o,"",sizes,false,[],false,false)
+            newline(mut render)?
+            render.writer.flush()?
+            if args.rows[i].kind == 4 && o.depth > 0 { walk(mut render,mut scan,o,name_of(args,i).to_owned(),false)? }
+        }
+    } else {
+        if !files.is_empty() { listing(mut render,args,files,o,cwd,"",0)? }
+        for i in dirs { walk(mut render,mut scan,o,name_of(args,i).to_owned(),order.len()>1)? }
+    }
+    if o.json { render.writer.write_str("]\n")? }
+    render.writer.finish()?
+    scan.code
+}

@@ -1,0 +1,122 @@
+namespace blsd
+
+priv fn control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) ||
+    (c >= 0x2066 && c <= 0x2069) || c is 0x200b | 0x200e | 0x200f | 0xfeff
+}
+
+priv fn escaped(mut out: std.bytes.Bytes, n: str, literal: bool) {
+    let quote = n.starts_with("#") || n.starts_with("~") || n == "{" || n == "}"
+    let apostrophe = false
+    let simple = true
+    let index: u64 = 0
+    let dirty = false
+    for c in n.chars() {
+        if control(c) {
+            dirty = true
+            quote = true
+            simple = false
+        } else if c == '\'' {
+            apostrophe = true
+            quote = true
+        } else if c == ' ' { quote = true }
+        else if c is '!' | '"' | '$' | '&' | '(' | ')' | '*' | ';' | '<' | '=' | '>' | '?' | '[' | '\\' | '^' | 96 | '|' {
+            quote = true
+            simple = false
+        } else if (index > 0 && c is '#' | '~') || c is '{' | '}' { simple = false }
+        index += 1
+    }
+    quote = quote && !literal
+    if !dirty && !quote {
+        out.push_str(n)
+        return
+    }
+    let delim: u8 = if apostrophe && simple { '"' } else { '\'' }
+    if quote { out.push_byte(delim) }
+    let i: u64 = 0
+    while i < n.len() {
+        let d = std.text.decode_char(n,i)
+        let c: u32 = d.c
+        if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if control(c) {
+            out.push_str("\\u{")
+            out.push_hex(c.to_u64(),0,.Lower)
+            out.push_byte('}')
+        } else if c == '\'' && quote && delim == '\'' { out.push_str("'\\''") }
+        else { out.push_str(n[i..i+d.len]) }
+        i += d.len
+    }
+    if quote { out.push_byte(delim) }
+}
+
+priv fn safe(n: str) -> str {
+    let out = std.bytes.Bytes.new()
+    escaped(mut out,n,true)
+    out.into_str_lossy()
+}
+
+priv fn uri(mut out: std.bytes.Bytes, path: [u8]) {
+    for c in path {
+        if letter(c) || digit(c) || c is '/' | '-' | '_' | '.' | '~' { out.push_byte(c) }
+        else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(),2,.Upper)
+        }
+    }
+}
+
+priv fn wide(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) ||
+    (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe10 && c <= 0xfe6f) || (c >= 0xff01 && c <= 0xff60) ||
+    (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd)
+}
+
+priv fn width(bytes: [u8]) -> u64 {
+    let w: u64 = 0
+    let i: u64 = 0
+    let prev: u64 = 0
+    let join = false
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 27 && i+1 < bytes.len() {
+            let osc = bytes[i+1] == ']'
+            i += 2
+            while i < bytes.len() {
+                let c = bytes[i]
+                i += 1
+                if !osc && c >= 64 && c <= 126 { break }
+                if osc && c == 7 { break }
+                if osc && c == 27 && i < bytes.len() && bytes[i] == '\\' {
+                    i += 1
+                    break
+                }
+            }
+        } else if b < 128 {
+            if b >= 32 { w += 1 }
+            prev = 1
+            i += 1
+        } else {
+            let .Some(d) = (try std.bytes.decode_utf8_at(bytes,i)).ok() else {
+                i += 1
+                w += 1
+                continue
+            }
+            i += d.len
+            let c: u32 = d.c
+            if c == 0xfe0f && prev == 1 {
+                w += 1
+                prev = 2
+            } else if c == 0x200d { join = true }
+            else if (c >= 0x300 && c <= 0x36f) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x1f3fb && c <= 0x1f3ff) { continue }
+            else {
+                prev = if wide(c) { 2 } else { 1 }
+                if !join { w += prev }
+                join = false
+            }
+        }
+    }
+    w
+}

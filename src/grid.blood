@@ -1,0 +1,108 @@
+namespace blsd
+
+priv fn columns(available: u64,w: u64,n: u64) -> u64 {
+    std.num.max(1,std.num.min(n,available.saturating_add(2)/(w+2)))
+}
+
+priv fn measure(mut render: Renderer,b: Batch,order: [u32],o: Options,dir: str) -> Vec<u64> needs { std.sys.Clock } {
+    let sizes = Vec.filled<u64>(o.blocks.len(),0)
+    if o.header && o.layout != "grid" {
+        for j in 0..sizes.len() { sizes[j] = label(o.blocks[j]).len() }
+    }
+    for j in 0..sizes.len() {
+        let k: view str = o.blocks[j]
+        if j+1 == sizes.len() && o.layout != "grid" && !(k is "links" | "inode" | "size" | "allocated_size" | "size_value") && !o.header { continue }
+        for i in order {
+            render_field(mut render.field,mut render.dates,render.names,render.theme,o,b,i,k,dir,render.host)
+            let w = width(render.field.view_of())
+            if sizes[j] < w { sizes[j] = w }
+        }
+    }
+    sizes
+}
+
+priv fn edge(mut out: std.bytes.Bytes,levels: Vec<bool>,last: bool,o: Options,t: Theme) {
+    if o.color == "always" { paint(mut out,t,"tree-edge",245,240) }
+    for more in levels { out.push_str(if more { "│   " } else { "    " }) }
+    out.push_str(if last { "└── " } else { "├── " })
+    if o.color == "always" { out.push_str(RESET) }
+}
+
+priv fn cell(mut render: Renderer,b: Batch,i: u32,o: Options,dir: str,sizes: Vec<u64>,pad: bool,levels: Vec<bool>,branch: bool,last: bool) needs { std.sys.Clock } {
+    let at = o.blocks.index_of("name") ?? 0
+    for j in 0..o.blocks.len() {
+        if j > 0 { render.line.push_byte(' ') }
+        if branch && j == at { edge(mut render.line,levels,last,o,render.theme) }
+        let k: view str = o.blocks[j]
+        render_field(mut render.field,mut render.dates,render.names,render.theme,o,b,i,k,dir,render.host)
+        let right = k is "links" | "inode" | "size" | "allocated_size" | "size_value"
+        let align = right || pad || j+1 < o.blocks.len()
+        let gap: u64 = if align { sizes[j].saturating_sub(width(render.field.view_of())) } else { 0 }
+        if right { spaces(mut render.line,gap) }
+        render.line.push_bytes(render.field.view_of())
+        if !right { spaces(mut render.line,gap) }
+    }
+}
+
+priv fn newline(mut render: Renderer) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    render.line.push_byte('\n')
+    render.writer.write_bytes(render.line.view_of())?
+    render.line.clear()
+    render.emitted = true
+}
+
+priv fn headings(mut render: Renderer,o: Options,sizes: Vec<u64>,indent: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    spaces(mut render.line,indent)
+    for j in 0..sizes.len() {
+        let title = label(o.blocks[j])
+        let gap = sizes[j].saturating_sub(title.len())
+        if j > 0 { render.line.push_byte(' ') }
+        if o.color == "always" { sgr(mut render.line,"4") }
+        spaces(mut render.line,gap/2)
+        render.line.push_str(title)
+        if j+1 < sizes.len() || o.color == "always" { spaces(mut render.line,gap-gap/2) }
+        if o.color == "always" { render.line.push_str(RESET) }
+    }
+    newline(mut render)?
+}
+
+priv fn listing(mut render: Renderer,b: Batch,order: Vec<u32>,o: Options,dir: str,parent: str,indent: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if o.json {
+        for i in order {
+            if render.emitted { render.writer.write_str(",\n")? }
+            json_entry(mut render.line,b,i,parent)
+            render.writer.write_bytes(render.line.view_of())?
+            render.line.clear()
+            render.emitted = true
+        }
+        return
+    }
+    let sizes = measure(mut render,b,order,o,dir)
+    if o.header && o.layout != "grid" { headings(mut render,o,sizes,indent)? }
+    let w = sizes.len().saturating_sub(1)
+    for s in sizes { w += s }
+    let cols: u64 = if o.layout == "grid" { columns(o.width.saturating_sub(indent),w,order.len()) } else { 1 }
+    let rows = (order.len()+cols-1)/cols
+    // The global bound is conservative. Within each multi-block column
+    // align only its own fields, without widening that bound.
+    let per_column: Vec<Vec<u64>> = []
+    if cols > 1 && sizes.len() > 1 {
+        let pos: u64 = 0
+        while pos < order.len() {
+            let end = std.num.min(pos+rows,order.len())
+            per_column.push(measure(mut render,b,order[pos..end],o,dir))
+            pos = end
+        }
+    }
+    for row in 0..rows {
+        spaces(mut render.line,indent)
+        let p = row
+        while p < order.len() {
+            if p != row { spaces(mut render.line,2) }
+            let widths: view Vec<u64> = if per_column.is_empty() { sizes } else { per_column[p/rows] }
+            cell(mut render,b,order[p],o,dir,widths,p+rows < order.len(),[],false,false)
+            p += rows
+        }
+        newline(mut render)?
+    }
+}

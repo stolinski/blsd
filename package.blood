@@ -1,0 +1,8 @@
+Package {
+    name: "blsd"
+    version: "0.1.0"
+    entry: "blsd.main"
+    deps: []
+    caps: [.Fs, .Env, .Stdio, .Tty, .Clock, .Process]
+    ffi: Ffi { symbols: ["getpwuid", "getgrgid", "listxattr", "llistxattr"] }
+}

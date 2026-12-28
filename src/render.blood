@@ -1,0 +1,172 @@
+namespace blsd
+
+priv fn spaces(mut out: std.bytes.Bytes,count: u64) {
+    for _ in 0..count { out.push_byte(' ') }
+}
+
+priv fn label(b: str) -> str {
+    match b {
+        "permission" => "Permissions", "user" => "User", "group" => "Group",
+        "size" | "size_value" => "Size", "date" => "Date Modified", "inode" => "INode",
+        "links" => "Links", "allocated_size" => "Allocated Size", "git" => "Git",
+        "context" => "Context", _ => "Name",
+    }
+}
+
+priv fn indicator(r: Entry,style: str) -> str {
+    if style == "none" { return "" }
+    if r.kind == 4 { return "/" }
+    if style == "slash" { return "" }
+    match r.kind {
+        1 => "|", 10 => "@", 12 => "=", 8 if style == "classify" && r.mode & 0o111 != 0 => "*",
+        _ => "",
+    }
+}
+
+priv struct Renderer {
+    writer: std.io.StdoutWriter = std.io.StdoutWriter.with_capacity(65536)
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    field: std.bytes.Bytes = std.bytes.Bytes.new()
+    theme: Theme
+    names: Names = Names {}
+    dates: Dates
+    host: str = ""
+    emitted: bool = false
+}
+
+priv fn render_name(mut out: std.bytes.Bytes,t: Theme,o: Options,b: Batch,i: u32,dir: str,host: str) {
+    let r = b.rows[i]
+    let n: view str = name_of(b,i)
+    let name: view str = if dir == "" && o.layout == "tree" { std.path.file_name_view(n) ?? n } else { n }
+    if o.link == "always" {
+        out.push_str("\x1b]8;;file://")
+        uri(mut out,host)
+        if n.starts_with("/") { uri(mut out,n) }
+        else {
+            uri(mut out,dir)
+            if !dir.ends_with("/") { out.push_byte('/') }
+            uri(mut out,n)
+        }
+        out.push_str("\x1b\\")
+    }
+    if o.color == "always" { paint_name(mut out,t,r,name) }
+    if o.icon == "always" {
+        out.push_str(icon(t,r,name,o.theme=="unicode"))
+        out.push_str(o.separator)
+    }
+    escaped(mut out,name,o.literal)
+    if o.color == "always" { out.push_str(RESET) }
+    if o.link == "always" { out.push_str("\x1b]8;;\x1b\\") }
+    out.push_str(indicator(r,o.indicator))
+    if r.kind == 10 && b.targets.get_view(i) is .Some(target) {
+        out.push_byte(' ')
+        out.push_str(o.arrow)
+        out.push_byte(' ')
+        if o.color == "always" { paint_name(mut out,t,r,target) }
+        escaped(mut out,target,true)
+        if o.color == "always" { out.push_str(RESET) }
+    }
+}
+
+priv fn render_field(mut out: std.bytes.Bytes,mut dates: Dates,owners: Names,t: Theme,o: Options,b: Batch,i: u32,key: str,dir: str,host: str) needs { std.sys.Clock } {
+    out.clear()
+    let r = b.rows[i]
+    if key == "name" {
+        render_name(mut out,t,o,b,i,dir,host)
+        return
+    }
+    if key == "permission" {
+        permission(mut out,r,o,t)
+        return
+    }
+    if key == "git" {
+        for j in 0..2 {
+            let code = (if j == 0 { r.git >> 4 } else { r.git & 15 }).to_u64()
+            if o.color == "always" {
+                let colors: [u64;10] = [245,245,245,2,2,3,1,2,3,1]
+                paint(mut out,t,GIT_KEYS[code],colors[code],if code < 3 { 240 } else { colors[code] })
+            }
+            out.push_byte(SYMBOLS.byte(code))
+            if o.color == "always" { out.push_str(RESET) }
+        }
+        return
+    }
+    if r.failed || key == "context" {
+        out.push_byte('?')
+        return
+    }
+    if key == "inode" || key == "allocated_size" {
+        if o.color == "always" { paint(mut out,t,"inode.valid",13,90) }
+        if key == "inode" { out.push_u64(b.inodes[i]) }
+        else if o.human { size_text(mut out,b.allocated[i],o.size,false,false) }
+        else { out.push_u64((b.allocated[i]+1023)/1024) }
+        if o.color == "always" { out.push_str(RESET) }
+        return
+    }
+    let m = b.data[i]
+    let styled = o.color == "always"
+    match key {
+        "user" => {
+            if styled { paint(mut out,t,"user",230,26) }
+            if owners.users.get_view(m.uid) is .Some(s) { out.push_str(s) }
+        },
+        "group" => {
+            if styled { paint(mut out,t,"group",187,28) }
+            if owners.groups.get_view(m.gid) is .Some(s) { out.push_str(s) }
+        },
+        "links" => {
+            if styled { paint(mut out,t,"links.valid",13,90) }
+            out.push_u64(m.links.to_u64())
+        },
+        "date" => {
+            if styled {
+                if m.sec > dates.now-3600 { paint(mut out,t,"date.hour-old",40,28) }
+                else if m.sec > dates.now-86400 { paint(mut out,t,"date.day-old",42,34) }
+                else { paint(mut out,t,"date.older",36,30) }
+            }
+            date_text(mut out,mut dates,m.sec,m.nano,o.date)
+        },
+        _ => {
+            if styled {
+                if m.size < 1048576 { paint(mut out,t,"size.small",229,130) }
+                else if m.size < 1073741824 { paint(mut out,t,"size.medium",216,166) }
+                else { paint(mut out,t,"size.large",172,124) }
+            }
+            if r.kind is 2 | 6 { device(mut out,m.size) }
+            else { size_text(mut out,m.size,o.size,o.thousands=="en",key=="size_value") }
+        },
+    }
+    if styled { out.push_str(RESET) }
+}
+
+priv fn json_entry(mut out: std.bytes.Bytes,b: Batch,i: u32,parent: str) {
+    let n: view str = name_of(b,i)
+    let r = b.rows[i]
+    let m = b.data[i]
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out,n)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out,if parent == "" { n.to_owned() } else { std.path.join(parent,n.to_owned()) })
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out,match r.kind { 4 => "directory", 8 => "file", 10 => "symlink", 1 => "pipe", 12 => "socket", 2 => "char-device", 6 => "block-device", _ => "special" })
+    out.push_str(",\"size\":")
+    out.push_u64(m.size)
+    out.push_str(",\"uid\":")
+    out.push_u64(m.uid.to_u64())
+    out.push_str(",\"gid\":")
+    out.push_u64(m.gid.to_u64())
+    out.push_str(",\"mode\":")
+    out.push_u64(r.mode.to_u64())
+    out.push_str(",\"inode\":")
+    out.push_u64(b.inodes[i])
+    out.push_str(",\"links\":")
+    out.push_u64(m.links.to_u64())
+    out.push_str(",\"date\":")
+    if m.sec < -9223372036 || m.sec > 9223372035 { out.push_str("null") }
+    else { std.json.push_str(mut out,std.time.format_rfc3339(std.time.Timestamp { ns: m.sec*1000000000+m.nano.to_i64() })) }
+    if b.targets.get_view(i) is .Some(target) {
+        out.push_str(",\"target\":")
+        std.json.push_str(mut out,target)
+    }
+    out.push_byte('}')
+}

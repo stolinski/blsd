@@ -1,0 +1,85 @@
+namespace blsd
+
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    escaped(mut out,s,false)
+    out.into_str_lossy()
+}
+
+test "GNU shell quoting" {
+    for (n,want) in [
+        ("alpha","alpha"),("a b","'a b'"),("a'b","\"a'b\""),("a' b","\"a' b\""),
+        ("a'$","'a'\\''$'"),("#a","'#a'"),("~a","'~a'"),("a#","a#"),("a~","a~"),
+        ("{","'{'"),("}","'}'"),("{a}","{a}"),("a]","a]"),("a[","'a['"),
+        ("a\\b","'a\\b'"),("x&y","'x&y'"),("x | y","'x | y'"),("a;b","'a;b'"),
+        ("a>b","'a>b'"),("a<b","'a<b'"),("=?","'=?'"),("!","'!'"),("*","'*'"),
+        ("^","'^'"),("(","'('"),(")","')'"),("a\"","'a\"'"),("a\n","'a\\n'"),
+        ("a%","a%"),("a:","a:"),("a,b","a,b"),("α","α"),("a\tb","'a\\tb'"),
+    ] { assert quoted(n) == want }
+}
+
+test "controls remain escaped in literal mode" {
+    assert safe("\x1b[31m\n\t\r\x07\x7f") == "\\u{1b}[31m\\n\\t\\r\\u{7}\\u{7f}"
+    assert safe("\u{9b}\u{202e}\u{2067}\u{feff}") == "\\u{9b}\\u{202e}\\u{2067}\\u{feff}"
+    let out = std.bytes.Bytes.new()
+    uri(mut out,"/A b\x1b\x07#")
+    assert out.to_str()? == "/A%20b%1B%07%23"
+}
+
+test "visible width and column bounds" {
+    assert width("hi界") == 4
+    assert width("a\u{301}") == 1
+    assert width("\x1b[38;5;200mhi\x1b[0m") == 2
+    assert width("\x1b]8;;file:///a\x1b\\abc\x1b]8;;\x1b\\") == 3
+    for glyph in UNICODE { assert width(glyph) == 2 && !glyph.contains(" ") }
+    assert columns(91,29,17) == 3
+    assert columns(90,29,17) == 2
+    assert columns(0,100,15) == 1
+    assert columns(std.u64.MAX,1,4) == 4
+}
+
+test "size thresholds, grouping and devices" {
+    for (n,mode,want) in [
+        (0u64,"default","0 B"),(1023,"default","1023 B"),(1024,"default","1.0 KB"),
+        (1047552,"default","1023 KB"),(1047553,"default","1.0 MB"),
+        (999000,"si","999 KB"),(999001,"si","1.0 MB"),(1000000,"si","1.0 MB"),
+        (4000000,"si","4.0 MB"),(4000000,"iec","3.8 MiB"),(4000000,"short","3.8M"),
+        (9940,"si","9.9 KB"),(9960,"si","10 KB"),(44040192,"bytes","44,040,192"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        size_text(mut out,n,mode,mode=="bytes",false)
+        assert out.to_str()? == want
+    }
+    let out = std.bytes.Bytes.new()
+    device(mut out,if std.os.target() is .MacOs { 0x0a0000eb } else { 0xaeb })
+    assert out.to_str()? == "10, 235"
+}
+
+test "ISO, fractional, dual date and relative" {
+    provide { std.sys.Clock.Fixed } {
+        for (mode,sec,want) in [
+            ("iso",0i64,"01-01 00:00"),("iso",60,"1970-01-01"),("iso",-15778476,"1969-07-02"),
+            ("+%F\n%H:%M",0,"00:00"),("+%F\n%H:%M",60,"1970-01-01"),
+            ("+%T%.3f",0,"00:00:00.123"),("relative",0,"now"),("relative",-172800,"2 days ago"),
+            ("relative",300,"in 5 minutes"),("iso",std.i64.MIN,"-"),
+        ] {
+            let d = dates(mode,0)
+            let out = std.bytes.Bytes.new()
+            date_text(mut out,mut d,sec,123456789,mode)
+            assert out.to_str()? == want
+        }
+    }
+}
+
+test "mode bits and indicators" {
+    let o = Options {}
+    let r = Entry { start:0,end:0,kind:8,mode:0o7754,marker:true }
+    let out = std.bytes.Bytes.new()
+    permission(mut out,r,o,Theme {})
+    assert out.to_str()? == ".rwsr-sr-T@"
+    assert indicator(r,"classify") == "*" && indicator(r,"file-type") == ""
+    o.perm = "octal"
+    out.clear()
+    permission(mut out,r,o,Theme {})
+    assert out.to_str()? == ".7754@"
+}

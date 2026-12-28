@@ -1,0 +1,97 @@
+namespace blsd
+
+// Two four-bit ranks, higher priority wins independently on each side.
+priv const GIT_KEYS: [str;10] = ["git-status.default","git-status.unmodified","git-status.ignored",
+    "git-status.new-in-index","git-status.new-in-workdir","git-status.typechange",
+    "git-status.deleted","git-status.renamed","git-status.modified","git-status.conflicted"]
+priv const SYMBOLS: str = "-.IN?TDRMC"
+priv fn rank(c: u8) -> u8 {
+    match c { '!' => 2, '?' => 4, 'A' => 3, 'T' => 5, 'R' | 'C' => 7, 'D' => 6, 'M' => 8, 'U' => 9, _ => 1 }
+}
+
+priv fn git_parse(mut states: Map<str,u8>, root: str, bytes: [u8]) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = std.bytes.find_byte(bytes,i,bytes.len(),0)
+        let tag = bytes[i]
+        let fields: u64 = match tag { '1' => 8, '2' => 9, 'u' => 10, _ => 1 }
+        let code: u8 = if tag == 'u' { 25 } else if fields == 1 { 16+rank(tag) }
+            else if end-i >= 4 { rank(bytes[i+2])*16+rank(bytes[i+3]) } else { 0 }
+        for _ in 0..fields {
+            if i == end { break }
+            i = std.num.min(end,std.bytes.find_byte(bytes,i,end,' ')+1)
+        }
+        let path_end = end
+        if i < end && bytes[end-1] == '/' { path_end -= 1 }
+        if i < path_end && tag != '#' {
+            let rel = std.text.from_utf8_lossy(bytes[i..path_end])
+            let path = std.path.join(root,rel)
+            let j = path.len()
+            while j > root.len() {
+                let key: view str = path[0..j]
+                let old = states.get(key) ?? 0
+                let value = std.num.max(old & 240,code & 240) | std.num.max(old & 15,code & 15)
+                states.insert(key.to_owned(),value)
+                while j > root.len() && path.byte(j-1) != '/' { j -= 1 }
+                if j > 0 { j -= 1 }
+            }
+        }
+        i = end+1
+        if tag == '2' && i < bytes.len() { i = std.bytes.find_byte(bytes,i,bytes.len(),0)+1 }
+    }
+}
+
+priv fn repository(dir: str) -> str needs { std.sys.Fs } {
+    let p = dir.clone()
+    while p != "" {
+        if std.sys.Fs.exists(std.path.join(p,".git")) ?? false { return p }
+        let up = std.path.parent(p) ?? ""
+        if p == up { break }
+        p = move up
+    }
+    ""
+}
+
+priv struct Git {
+    states: Map<str,u8> = Map.new()
+    seen: Set<str> = Set.new()
+}
+
+priv fn status(mut git: Git,dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if git.seen.contains(dir) { return }
+    let root = repository(dir)
+    if root == "" { return }
+    let cmd = std.sys.command("git")
+    cmd.args = ["-C",dir.clone(),"--no-optional-locks","-c","core.quotepath=false","status","--porcelain=v2","-z","--untracked-files=all","--ignored=matching","--","."]
+    if (try std.sys.run_bytes(cmd,67108864)).ok() is .Some(result) {
+        if result.status is .Code(0) && !result.truncated {
+            let _ = git.seen.insert(dir.clone())
+            git_parse(mut git.states,root,result.stdout)
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("blsd: cannot read git status in ${safe(dir)}")
+}
+
+priv fn load_rules(mut rules: Vec<Rule>,dir: str,initial: bool) needs { std.sys.Fs } {
+    let paths: Vec<str> = [dir.clone()]
+    if initial {
+        let root = repository(dir)
+        if root != "" {
+            if (try std.sys.Fs.read_text(std.path.join(root,".git/info/exclude"))).ok() is .Some(s) { add_rules(mut rules,"$root/",s) }
+            let p = dir.clone()
+            while p != root {
+                let up = std.path.parent(p) ?? ""
+                if up == "" || p == up { break }
+                paths.push(up.clone())
+                p = move up
+            }
+        }
+    }
+    let i = paths.len()
+    while i > 0 {
+        i -= 1
+        let base = paths[i].clone()
+        if (try std.sys.Fs.read_text(std.path.join(base,".gitignore"))).ok() is .Some(s) { add_rules(mut rules,"$base/",s) }
+    }
+}

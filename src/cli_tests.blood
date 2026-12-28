@@ -1,0 +1,103 @@
+namespace blsd
+
+test "independent options in clusters" {
+    for (arg,show,sort) in [
+        ("-f","all","none"),("-ft","all","time"),("-tf","all","none"),
+        ("-fA","almost-all","none"),("-Af","all","none"),("-fS","all","size"),
+        ("-fAt","almost-all","time"),("-aU","all","none"),("-Xf","all","none"),
+        ("-fv","all","version"),("-ftU","all","none"),("-rf","all","none"),
+        ("-lf","all","none"),
+    ] {
+        let o = Options {}
+        assert parse(mut o,[arg.clone()]) == ""
+        assert o.show == show && o.sort == sort
+    }
+}
+
+test "layout, indicators, dereference, attached values and operands" {
+    let o = Options {}
+    assert parse(mut o,["-laLH","-Fp","--tree","-1","--grid","-w91","-I..","--","-b"]) == ""
+    assert resolve(mut o,false,0)
+    assert o.layout == "grid" && o.width == 91 && o.literal
+    assert o.indicator == "slash" && o.follow == "args"
+    assert o.blocks.len() == 6 && o.paths[0] == "-b" && o.ignores[0] == ".."
+    let a = Options {}
+    assert parse(mut a,["-pF","-nZisg","--sort=Name","--size","iec"]) == ""
+    assert resolve(mut a,true,80)
+    assert a.layout == "oneline" && a.indicator == "classify" && a.numeric
+    assert std.text.join(a.blocks,",") == "inode,allocated_size,permission,user,group,context,size,date,git,name"
+    assert a.sort == "Name" && a.size == "iec"
+}
+
+test "bad flags, bad values, and conflicts" {
+    for arg in ["-Q","--wat","--sort=test","--date=+a\nb\nc","--width=-1","-I[","--blocks=foo","--size","--color=off"] {
+        let o = Options {}
+        assert parse(mut o,[arg.clone()]) != ""
+    }
+    for arg in ["-d","--tree"] {
+        let o = Options {}
+        assert parse(mut o,["-R",arg.clone()]) == ""
+        assert !resolve(mut o,false,0)
+    }
+}
+
+test "classic and JSON override styling" {
+    let o = Options {}
+    assert parse(mut o,["--classic","--color=always","--si","-g","--group-directories-first"]) == ""
+    assert resolve(mut o,true,80)
+    assert o.color == "never" && o.size == "bytes" && o.group == "none" && o.arrow == "->"
+    let j = Options {}
+    assert parse(mut j,["--json","--color=always","--tree","--icon=always"]) == ""
+    assert resolve(mut j,true,80)
+    assert j.layout == "json" && j.icon == "never" && j.color == "never"
+}
+
+test "configuration subset and precedence" {
+    let entries = yaml("blocks:\n  - name\n  - git\nsorting: {column: git-status, reverse: true}\nicons:\n  separator: ' # ' # note\ncolor:\n  theme:\n    light: white\n    dark: black")?
+    let o = Options {}
+    for e in entries { assert config_option(mut o,e.0,e.1) }
+    assert o.sort == "git-status" && o.reverse && o.blocks.len() == 2
+    assert o.separator == " # " && o.light == "white" && o.dark == "black"
+    assert (try yaml("no colon")).is_err()
+    assert (try yaml("blocks: [name")).is_err()
+    assert yaml(DEFAULT_CONFIG)?.len() > 10
+}
+
+test "discovery, NO_COLOR and environment precedence" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME","/home")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME","/xdg")
+        std.sys.Env.Test.set("NO_COLOR","0")
+        std.sys.Env.Test.set("LSD_FILE_TIME","atime")
+        std.sys.Env.Test.set("TIME_STYLE","long-iso")
+        let dirs = search_dirs()
+        assert dirs[0] == "/home/.config/lsd"
+        let a = Options {}
+        assert configure(mut a,[],dirs,"",false)
+        assert a.color == "never" && a.field == "atime" && a.date == "+%F %H:%M"
+        std.sys.Fs.make_dir_all(dirs[0])?
+        std.sys.write_text("/home/.config/lsd/config.yml","color:\n  when: always\nblocks: [links,name]")?
+        let b = Options {}
+        assert configure(mut b,["-l"],dirs,"",false)
+        assert b.color == "always" && b.defaults.len() == 2
+        let c = Options {}
+        assert configure(mut c,["--color=auto","--ftime=ctime","--date=iso"],dirs,"",false)
+        assert c.color == "auto" && c.field == "ctime" && c.date == "iso"
+        std.sys.Env.Test.set("NO_COLOR","")
+        let d = Options {}
+        assert configure(mut d,[],dirs,"",true)
+        assert d.color == "auto"
+    }
+}
+
+test "need mask is lazy" {
+    let o = Options { blocks: ["name"], layout: "grid" }
+    let n = requirements(o)
+    assert !n.stat && !n.xattr && !n.target && !n.git
+    o.blocks.push("permission")
+    assert !requirements(o).xattr
+    o.layout = "oneline"
+    assert requirements(o).xattr
+    o.noattr = true
+    assert !requirements(o).xattr
+}

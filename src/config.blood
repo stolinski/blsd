@@ -1,0 +1,273 @@
+namespace blsd
+
+// Only the lsd subset is accepted. Keep repeated sequence items in order.
+priv fn scalar(raw: str) -> str fails { std.Malformed } {
+    let v = raw.trim()
+    if v.starts_with("'") || v.starts_with("\"") {
+        if v.len() < 2 || v.byte(0) != v.byte(v.len()-1) { fail std.Malformed { at: 0 } }
+        let body = v[1..v.len()-1].clone()
+        if v.starts_with("'") { return body.replace("''","'") }
+        return body.replace("\\n","\n").replace("\\t","\t").replace("\\\"","\"").replace("\\\\","\\")
+    }
+    v
+}
+
+priv fn yaml(text: str) -> Vec<(str,str)> fails { std.Malformed } {
+    let entries: Vec<(str,str)> = []
+    let stack: Vec<(u64,str)> = []
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let end = raw.len()
+        let q: u8 = 0
+        let i: u64 = 0
+        while i < raw.len() {
+            let c = raw.byte(i)
+            if q == 0 && c == '#' && (i == 0 || raw.byte(i-1) == ' ') {
+                end = i
+                break
+            }
+            if q == 0 && (i == 0 || raw.byte(i-1) is ' ' | ':' | '[' | ',') && c is '"' | '\'' { q = c }
+            else if q == c { q = 0 }
+            else if q == '"' && c == '\\' { i += 1 }
+            i += 1
+        }
+        if q != 0 { fail std.Malformed { at: number } }
+        let line = raw[0..end].trim()
+        if line == "" || line == "---" || line == "..." { continue }
+        let indent = raw.len()-raw.trim_start_view().len()
+        let item = line.starts_with("- ")
+        while !stack.is_empty() {
+            let last = stack[stack.len()-1].0
+            if last < indent || (last == indent && item) { break }
+            stack.truncate(stack.len()-1)
+        }
+        let key = ""
+        for part in stack {
+            if !key.is_empty() { key.push(".") }
+            key.push(part.1)
+        }
+        if item {
+            if key == "" { fail std.Malformed { at: number } }
+            entries.push((key,scalar(line[2..line.len()])?))
+            continue
+        }
+        let sep = line.find(":") ?? line.len()
+        if sep == 0 || sep >= line.len() { fail std.Malformed { at: number } }
+        let field = scalar(line[0..sep])?
+        let value = line[sep+1..line.len()].trim()
+        if value == "" {
+            stack.push((indent,field))
+            continue
+        }
+        if key != "" { key.push(".") }
+        key.push(field)
+        if value.starts_with("[") || value.starts_with("{") {
+            let map = value.starts_with("{")
+            if !(if map { value.ends_with("}") } else { value.ends_with("]") }) { fail std.Malformed { at: number } }
+            let inner = value[1..value.len()-1].clone()
+            if inner == "" { continue }
+            if !map && !(key is "blocks" | "tree-filter" | "ignore-globs") {
+                entries.push((key,inner))
+                continue
+            }
+            for part in inner.split(",") {
+                if map {
+                    let colon = part.find(":") ?? part.len()
+                    if colon == part.len() { fail std.Malformed { at: number } }
+                    let sub = part[0..colon].trim()
+                    entries.push(("$key.$sub",scalar(part[colon+1..part.len()])?))
+                } else { entries.push((key.clone(),scalar(part)?)) }
+            }
+        } else { entries.push((key,scalar(value)?)) }
+    }
+    entries
+}
+
+priv fn config_option(mut o: Options,key: str,v: str) -> bool {
+    let yes = v == "true"
+    match key {
+        "color.theme" => {
+            o.dark = v.clone()
+            o.light = v.clone()
+        },
+        "color.theme.dark" => { o.dark = v.clone() },
+        "color.theme.light" => { o.light = v.clone() },
+        "color.when" => return set_option(mut o,"color",v),
+        "icons.when" => return set_option(mut o,"icon",v),
+        "icons.theme" => return set_option(mut o,"icon-theme",v),
+        "icons.separator" => { o.separator = v.clone() },
+        "sorting.column" => return set_option(mut o,"sort",v),
+        "sorting.dir-grouping" => return set_option(mut o,"group-dirs",v),
+        "recursion.depth" => return set_option(mut o,"depth",v),
+        "truncate-owner.after" => return set_option(mut o,"truncate-owner-after",v),
+        "truncate-owner.marker" => { o.marker = v.clone() },
+        "ignore-globs" => return set_option(mut o,"ignore-glob",v),
+        "symlink-arrow" => { o.arrow = v.clone() },
+        "layout" if v is "grid" | "tree" | "oneline" | "one-line" => { o.configured = v.clone() },
+        "display" if v is "all" | "almost-all" | "visible-only" | "directory-only" => {
+            o.show = v.clone()
+            o.dirs = v == "directory-only"
+        },
+        "blocks" | "permission" | "date" | "size" | "size-separator" | "width" | "max-shown" |
+        "hyperlink" | "indicator-style" | "tree-filter" | "ftime" => return set_option(mut o,key,v),
+        _ if !(v is "true" | "false") => return false,
+        "classic" => { o.classic = yes },
+        "recursion.enabled" => { o.recursive = yes },
+        "sorting.reverse" => { o.reverse = yes },
+        "dereference" => { if yes { o.follow = "all" } },
+        "indicators" => { if yes { o.indicator = "classify" } },
+        "gitignore" => { o.gitignore = yes },
+        "git" => { o.git = yes },
+        "no-symlink" => { o.nolink = yes },
+        "total-size" => { o.total = yes },
+        "no-xattr" => { o.noattr = yes },
+        "header" => { o.header = yes },
+        "literal" => { o.literal = yes },
+        "numeric" | "numeric-uid-gid" => { o.numeric = yes },
+        _ => return false,
+    }
+    true
+}
+
+priv fn search_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        dirs.push("$home/.config/lsd")
+        if std.os.target() is .MacOs { dirs.push("$home/Library/Application Support/lsd") }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && x.starts_with("/") && !dirs.contains("$x/lsd") { dirs.push("$x/lsd") }
+    dirs
+}
+
+priv fn candidate(dir: str,name: str) -> str needs { std.sys.Fs } {
+    let stem = if name.starts_with("/") { name.clone() } else { std.path.join(dir,name) }
+    if stem.ends_with(".yaml") || stem.ends_with(".yml") {
+        return if std.sys.Fs.exists(stem) ?? false { stem.clone() } else { "" }
+    }
+    if std.sys.Fs.exists("$stem.yaml") ?? false { return "$stem.yaml" }
+    if std.sys.Fs.exists("$stem.yml") ?? false { return "$stem.yml" }
+    ""
+}
+
+priv fn read_yaml(path: str) -> Option<Vec<(str,str)>> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let content = std.sys.Fs.read_text(path)?
+        .Some(yaml(content)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blsd: warning: cannot read ${safe(path)}")
+            .None
+        },
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("blsd: warning: invalid YAML at $at in ${safe(path)}")
+            .None
+        },
+    }
+}
+
+priv fn configure(mut o: Options,args: Vec<str>,dirs: Vec<str>,explicit: str,skip: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !skip {
+        let paths: Vec<str> = []
+        if explicit != "" { paths.push(explicit.clone()) }
+        else {
+            for dir in dirs {
+                let path = candidate(dir,"config")
+                if path != "" { paths.push(move path) }
+            }
+        }
+        for path in paths {
+            if read_yaml(path) is .Some(entries) {
+                for entry in entries {
+                    if !config_option(mut o,entry.0,entry.1) {
+                        let field = safe(entry.0)
+                        std.sys.Stdio.eprintln("blsd: warning: invalid configuration field $field in ${safe(path)}")
+                    }
+                }
+                o.defaults = std.mem.take(mut o.blocks)
+                break
+            } else if explicit != "" { return false }
+        }
+    }
+    if o.color == "auto" && std.sys.Env.var_bytes("NO_COLOR") is .Some(raw) && raw.len() > 0 { o.color = "never" }
+    if std.sys.Env.var("LSD_FILE_TIME") is .Some(f) { let _ = set_option(mut o,"ftime",f) }
+    if std.sys.Env.var("TIME_STYLE") is .Some(style) {
+        let fmt = match style { "full-iso" => "+%F %T.%f %z", "long-iso" => "+%F %H:%M", _ => style.clone() }
+        let _ = set_option(mut o,"date",fmt)
+    }
+    let globs = std.mem.take(mut o.ignores)
+    let filters = std.mem.take(mut o.filters)
+    let ok = parse(mut o,args) == ""
+    if o.ignores.is_empty() { o.ignores = move globs }
+    if o.filters.is_empty() { o.filters = move filters }
+    ok
+}
+
+priv fn color_code(s: str) -> str {
+    if (try std.num.parse_u64(s)).ok() is .Some(n) && n <= 255 { return "38;5;$n" }
+    let names: [str;16] = ["black","dark_red","dark_green","dark_yellow","dark_blue","dark_magenta","dark_cyan","grey","dark_grey","red","green","yellow","blue","magenta","cyan","white"]
+    for i in 0..16 { if s == names[i] { return "38;5;$i" } }
+    let rgb = s.split(",")
+    if rgb.len() == 3 {
+        let code = "38;2"
+        for v in rgb {
+            let n = std.num.parse_u64(v.trim()) ?? 256
+            if n > 255 { return "" }
+            code.push(";$n")
+        }
+        return code
+    }
+    ""
+}
+
+priv fn theme_files(mut t: Theme,dirs: Vec<str>,name: str,icons: bool,mut ls: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let paths = dirs.clone()
+    if name.starts_with("/") { paths = [""] }
+    for dir in paths {
+        let path = candidate(dir,name)
+        if path == "" { continue }
+        if read_yaml(path) is .Some(entries) {
+            let map = Map.new<str,str>()
+            let override_ls = ls.clone()
+            for e in entries {
+                if icons { map.insert(std.text.lower(e.0),e.1.clone()) }
+                else if e.0 is "ls_colors" | "ls-colors" { override_ls = e.1.clone() }
+                else {
+                    let code = color_code(e.1)
+                    if code == "" {
+                        std.sys.Stdio.eprintln("blsd: warning: cannot load custom theme ${safe(path)} (invalid color)")
+                        return
+                    }
+                    map.insert(e.0.clone(),move code)
+                }
+            }
+            if icons { t.icons = move map }
+            else {
+                t.colors = move map
+                ls = move override_ls
+            }
+        }
+        return
+    }
+    if name != "icons" && name != "colors" { std.sys.Stdio.eprintln("blsd: warning: cannot load custom theme ${safe(name)} (missing)") }
+}
+
+priv fn load_theme(mut o: Options,dirs: Vec<str>) -> Theme needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t = Theme {}
+    let ls = ""
+    if o.color == "always" {
+        let bg = std.sys.Env.var("TERM_BACKGROUND") ?? ""
+        let parts = (std.sys.Env.var("COLORFGBG") ?? "").split(";")
+        let index = std.num.parse_u64(parts[parts.len()-1]) ?? 0
+        t.light = bg == "light" || (bg == "" && index >= 7 && index != 8)
+        let name = if t.light { o.light.clone() } else { o.dark.clone() }
+        if name == "no-color" { o.color = "never" }
+        else if name != "no-lscolors" {
+            ls = std.sys.Env.var("LS_COLORS") ?? ""
+            if !o.skip { theme_files(mut t,dirs,if name == "default" { "colors" } else { name.clone() },false,mut ls) }
+            if ls != "" { parse_ls(mut t,ls) }
+        }
+    }
+    if !o.skip && o.icon == "always" && o.theme == "fancy" { theme_files(mut t,dirs,"icons",true,mut ls) }
+    t
+}

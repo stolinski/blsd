@@ -1,0 +1,272 @@
+namespace blsd
+
+priv fn grouped(mut out: std.bytes.Bytes,n: u64,sep: bool) {
+    if !sep || n < 1000 {
+        out.push_u64(n)
+        return
+    }
+    let s = "$n"
+    for i in 0..s.len() {
+        if i > 0 && (s.len()-i)%3 == 0 { out.push_byte(',') }
+        out.push_byte(s.byte(i))
+    }
+}
+
+priv fn size_text(mut out: std.bytes.Bytes,n: u64,mode: str,sep: bool,value_only: bool) {
+    let base: u64 = if mode == "si" { 1000 } else { 1024 }
+    if mode == "bytes" || n < base {
+        grouped(mut out,n,sep)
+        if mode != "bytes" && !value_only { out.push_str(if mode == "short" { "B" } else { " B" }) }
+        return
+    }
+    let unit = base
+    let power: u64 = 0
+    while power < 3 && n > unit*(base-1) {
+        power += 1
+        unit *= base
+    }
+    let tenths = n/unit*10 + (n%unit*10+unit/2)/unit
+    if tenths < 100 {
+        out.push_u64(tenths/10)
+        out.push_byte('.')
+        out.push_u64(tenths%10)
+    } else { out.push_u64((tenths+5)/10) }
+    if !value_only {
+        if mode != "short" { out.push_byte(' ') }
+        out.push_byte("KMGT".byte(power))
+        if mode == "iec" { out.push_byte('i') }
+        if mode != "short" { out.push_byte('B') }
+    }
+}
+
+priv fn device(mut out: std.bytes.Bytes,n: u64) {
+    let major = n >> 24
+    let minor = n & 0xffffff
+    if std.os.target() is .Linux {
+        major = ((n >> 8) & 0xfff) | ((n >> 32) & 0xfffff000)
+        minor = (n & 255) | ((n >> 12) & 0xffffff00)
+    }
+    out.push_u64(major)
+    out.push_str(", ")
+    out.push_u64(minor)
+}
+
+priv const RESET: str = "\x1b[0m"
+
+priv fn permission(mut out: std.bytes.Bytes,r: Entry,o: Options,t: Theme) {
+    let styled = o.color == "always"
+    if styled { paint_name(mut out,t,r,"") }
+    out.push_byte(match r.kind { 8 => '.', 4 => 'd', 10 => 'l', 12 => 's', 1 => '|', 2 => 'c', 6 => 'b', _ => '?' })
+    if styled { out.push_str(RESET) }
+    if r.failed { out.push_str("?????????") }
+    else if o.perm == "attributes" { out.push_byte('-') }
+    else if o.perm == "octal" {
+        if styled { paint(mut out,t,"permission.octal",6,6) }
+        for i in 0..4 { out.push_byte(((r.mode.to_u64() >> ((3-i)*3)) & 7).to_u8()+'0') }
+        if styled { out.push_str(RESET) }
+    } else {
+        for i in 0..9 {
+            let set = (r.mode.to_u64() >> (8-i)) & 1 != 0
+            let c: u8 = if set { "rwx".byte(i%3) } else { '-' }
+            if i%3 == 2 && (r.mode.to_u64() >> (11-i/3)) & 1 != 0 {
+                c = if i == 8 { if set { 't' } else { 'T' } } else if set { 's' } else { 'S' }
+            }
+            if styled {
+                match c {
+                    'r' => paint(mut out,t,"permission.read",2,2),
+                    'w' => paint(mut out,t,"permission.write",3,3),
+                    'x' => paint(mut out,t,"permission.exec",1,1),
+                    '-' => paint(mut out,t,"permission.no-access",245,240),
+                    _ => paint(mut out,t,"permission.exec-sticky",5,5),
+                }
+            }
+            out.push_byte(c)
+            if styled { out.push_str(RESET) }
+        }
+    }
+    if r.marker { out.push_byte('@') }
+}
+
+priv fn recent(sec: i64,now: i64) -> bool { sec <= now && sec > now-15778476 }
+
+priv fn relative(mut out: std.bytes.Bytes,delta: i64) {
+    let n = (if delta < 0 { -delta } else { delta }).to_u64()
+    if n < 11 {
+        out.push_str("now")
+        return
+    }
+    let (amount,unit) = if n < 60 { (n,"second") } else if n < 3600 { (n/60,"minute") }
+        else if n < 86400 { (n/3600,"hour") } else if n < 604800 { (n/86400,"day") }
+        else if n < 2592000 { (n/604800,"week") } else if n < 31536000 { (n/2592000,"month") }
+        else { (n/31536000,"year") }
+    if delta > 0 { out.push_str("in ") }
+    if amount == 1 { out.push_str(if unit == "hour" { "an" } else { "a" }) }
+    else { out.push_u64(amount) }
+    out.push_byte(' ')
+    out.push_str(unit)
+    if amount > 1 { out.push_byte('s') }
+    if delta < 0 { out.push_str(" ago") }
+}
+
+priv struct Dates {
+    now: i64 = 0
+    old: str = "%a %b %e %T %Y"
+    current: str = "%a %b %e %T %Y"
+    offsets: Map<i64,i64> = Map.new()
+    scratch: str = ""
+}
+
+priv fn dates(mode: str,now: i64) -> Dates {
+    let d = Dates { now }
+    if mode == "iso" {
+        d.old = "%F"
+        d.current = "%m-%d %H:%M"
+    } else if mode.starts_with("+") {
+        let pattern = mode[1..mode.len()].clone()
+        let parts = pattern.split("\n")
+        d.old = parts[0].replace("%R","%H:%M")
+        d.current = parts[parts.len()-1].replace("%R","%H:%M")
+    }
+    d
+}
+
+priv fn valid_date(fmt: str) -> bool {
+    if !fmt.starts_with("+") || fmt.split("\n").len() > 2 { return false }
+    let i: u64 = 1
+    while i < fmt.len() {
+        if fmt.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        i += 1
+        if i == fmt.len() { return false }
+        let c = fmt.byte(i)
+        if c is '.' | '3' | '6' | '9' {
+            if c == '.' { i += 1 }
+            if i < fmt.len() && fmt.byte(i) is '3' | '6' | '9' { i += 1 }
+            if i == fmt.len() || fmt.byte(i) != 'f' { return false }
+        } else if c is ':' | '#' {
+            i += 1
+            if i == fmt.len() || fmt.byte(i) != 'z' { return false }
+        } else {
+            if c is '_' | '-' | '0' { i += 1 }
+            if i >= fmt.len() || fmt.byte(i) >= 128 || !"AaBbCcDdeFfGgHhIjklMmNnPpRrSsTtUuVvWwXxYyZz+%".contains(fmt[i..i+1]) { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ordinal(d: std.time.Date) -> i64 {
+    std.time.days_from_civil(d)-std.time.days_from_civil(std.time.Date { year:d.year, month:1, day:1 })+1
+}
+
+priv fn padded(mut s: str,value: i64,count: u64,flag: u8) {
+    let raw = "$value"
+    if flag != '-' {
+        for _ in 0..count.saturating_sub(raw.len()) { s.push(if flag == '_' { " " } else { "0" }) }
+    }
+    s.push(raw)
+}
+
+priv fn custom_date(mut s: str,fmt: str,dt: std.time.DateTime,sec: i64,offset: i64) {
+    let i: u64 = 0
+    let hour: u8 = dt.time.hour
+    let twelve = ((hour.to_i64()+11)%12)+1
+    while i < fmt.len() {
+        let start = i
+        while i < fmt.len() && fmt.byte(i) != '%' { i += 1 }
+        s.push(fmt[start..i])
+        if i == fmt.len() { break }
+        i += 1
+        if i == fmt.len() { break }
+        let flag = fmt.byte(i)
+        if flag is '.' | ':' | '#' | '-' | '_' | '0' { i += 1 }
+        let digits: u64 = 9
+        if i < fmt.len() && digit(fmt.byte(i)) {
+            digits = (fmt.byte(i)-'0').to_u64()
+            i += 1
+        }
+        if i >= fmt.len() { break }
+        let c = fmt.byte(i)
+        i += 1
+        match c {
+            'f' => {
+                let ns = std.time.format_civil(dt,"%N")
+                if flag == '.' { s.push(".") }
+                s.push(ns[0..digits])
+            },
+            's' => s.push_i64(sec),
+            'z' | 'Z' | '+' => {
+                if c == '+' { std.time.push_civil(mut s,dt,"%FT%T") }
+                let zone = if offset < 0 { -offset } else { offset }
+                s.push(if offset < 0 { "-" } else { "+" })
+                padded(mut s,zone/3600,2,'0')
+                if flag == ':' || c == '+' || c == 'Z' { s.push(":") }
+                padded(mut s,zone/60%60,2,'0')
+            },
+            'n' => s.push("\n"),
+            't' => s.push("\t"),
+            'c' => std.time.push_civil(mut s,dt,"%a %b %e %T %Y"),
+            'X' => std.time.push_civil(mut s,dt,"%T"),
+            'x' | 'D' => std.time.push_civil(mut s,dt,"%m/%d/%y"),
+            'v' => std.time.push_civil(mut s,dt,"%e-%b-%Y"),
+            'h' => std.time.push_civil(mut s,dt,"%b"),
+            'I' | 'l' | 'r' => {
+                padded(mut s,twelve,2,if c == 'l' { '_' } else { flag })
+                if c == 'r' {
+                    std.time.push_civil(mut s,dt,":%M:%S ")
+                    s.push(if hour < 12 { "AM" } else { "PM" })
+                }
+            },
+            'k' => padded(mut s,hour.to_i64(),2,'_'),
+            'P' => s.push(if hour < 12 { "am" } else { "pm" }),
+            'p' => s.push(if hour < 12 { "AM" } else { "PM" }),
+            'C' => padded(mut s,dt.date.year.to_i64()/100,2,flag),
+            'j' => padded(mut s,ordinal(dt.date),3,flag),
+            'w' | 'u' | 'V' | 'W' | 'U' | 'G' | 'g' => {
+                let day = (std.time.days_from_civil(dt.date)+700003)%7
+                let thursday = std.time.add_days(dt.date,3-day)
+                let year = thursday.year.to_i64()
+                match c {
+                    'w' => s.push_i64((day+1)%7),
+                    'u' => s.push_i64(day+1),
+                    'G' => s.push_i64(year),
+                    'g' => padded(mut s,year%100,2,flag),
+                    'V' => padded(mut s,(ordinal(thursday)-1)/7+1,2,flag),
+                    _ => padded(mut s,(ordinal(dt.date)+6-(if c == 'U' { (day+1)%7 } else { day }))/7,2,flag),
+                }
+            },
+            _ => {
+                if flag is '-' | '_' | '0' {
+                    let pattern = "%"
+                    pattern.push(fmt[i-1..i])
+                    let raw = std.time.format_civil(dt,pattern)
+                    if (try std.num.parse_i64(raw.trim())).ok() is .Some(value) { padded(mut s,value,raw.len(),flag) }
+                    else { s.push(raw) }
+                } else { std.time.push_civil(mut s,dt,fmt[i-2..i]) }
+            },
+        }
+    }
+}
+
+priv fn date_text(mut out: std.bytes.Bytes,mut d: Dates,sec: i64,nano: u32,mode: str) needs { std.sys.Clock } {
+    if sec < -9223372036 || sec > 9223372035 {
+        out.push_byte('-')
+        return
+    }
+    if mode == "relative" {
+        relative(mut out,sec-d.now)
+        return
+    }
+    let ts = std.time.Timestamp { ns: sec*1000000000+nano.to_i64() }
+    let hour = sec/3600
+    if !d.offsets.contains(hour) { d.offsets.insert(hour,std.sys.Clock.zone_offset(ts) ?? 0) }
+    let offset = d.offsets.get(hour) ?? 0
+    let dt = std.time.at_offset(ts,offset)
+    d.scratch.clear()
+    let fmt: view str = if recent(sec,d.now) { d.current } else { d.old }
+    if mode.starts_with("+") { custom_date(mut d.scratch,fmt,dt,sec,offset) }
+    else { std.time.push_civil(mut d.scratch,dt,fmt) }
+    out.push_str(d.scratch)
+}
