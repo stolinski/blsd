@@ -40,8 +40,6 @@ Profiling `lsd 1.2.0` and auditing its codebase exposed six compounding bottlene
 5. **Startup overhead on every run:** `lsd` builds and throws away two 616-row icon `HashMap`s inside `Colors::new(Default)` (1,310 allocs) and parses a 4 KB embedded default YAML config whenever no `config.yaml` exists. `blsd` compiles Nerd Font/Unicode icons and default themes as static tables and only parses YAML when a user config file exists.
 6. **Dependency & binary bloat:** `lsd` pulls in 240 Cargo packages (including `libgit2`, ICU via `url`, both `chrono` and `jiff`, `crossterm`, `clap`, `serde_yaml`) for a 2.83 MB binary linked against 5 dylibs. `blsd` has zero external dependencies (`deps: []`), uses lazy pathspec-scoped `git status --porcelain=v2 -z` only when `--git` is active, and strips to 485 KB (macOS) / 504 KB (Linux).
 
-> **macOS note:** macOS also runs an unrelated built-in system daemon named `lsd` (`/usr/libexec/lsd`, Apple's Launch Services Daemon) that stays resident in Activity Monitor. `blsd` replaces the Rust CLI `ls` alternative, not Apple's system daemon.
-
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete technical deep dive and 52-PR triage.
 
 ## Highlights Adopted from `lsd`'s Open PRs
